@@ -1,273 +1,391 @@
 # Real-Time AML Detection Platform
 
-An Anti-Money Laundering (AML) analytics platform designed to identify potentially suspicious financial transactions, detect unusual money-transfer behaviour, analyse relationships between accounts, and support compliance investigations.
+**Team project** by Fayyaz Khan, Atharva Bhardwaj and Divyanshu Ranjan.
 
-> **Project status:** Initial project structure and configuration files have been created. The capabilities described below are the project scope and implementation plan; they should not be considered production-ready features until implemented and tested.
+Explainable anti-money-laundering (AML) detection on IBM's synthetic AML transactions dataset (HI-Small, 5.08 million transactions). The pipeline ingests and validates raw transactions, builds leakage-safe behavioural features, scores every transaction with XGBoost, explains each alert with SHAP reason codes, turns scores into a 0-100 risk score with High/Medium/Low tiers, and serves the alerts in a Streamlit investigation dashboard with case management.
 
----
+> **Status (December 2026):** the batch pipeline, risk scoring and dashboard work end to end on HI-Small. The same model also scores payments live from Kafka and raises the same alerts. An AI investigation assistant is experimental. Airflow rebuilds the batch pipeline from the raw CSV in Docker and checks every stage. A Docker image for the dashboard is planned; see [Roadmap](#roadmap).
+>
+> This is an educational prototype on synthetic data, not a certified AML compliance system.
 
-## 1. Business Problem
+## Results
 
-Criminals may move illegal funds through multiple bank accounts and transactions to conceal the origin, destination, and ownership of money. Traditional rule-based monitoring can miss complex patterns, unusual behaviour, and relationships spread across many transactions.
+Test period: 9-10 September 2022, **862,792 transactions, 956 laundering (0.11%)**. Thresholds and tier cut-offs were chosen on the validation period. The test period only reports results; it was scored twice, before and after the pattern features were added, and both results are shown below.
 
-This project aims to build a data-driven AML detection platform that helps identify suspicious activity and prioritise transactions or accounts for further investigation.
+| Model | Features | PR-AUC | ROC-AUC | Recall in top 1% of scores |
+|---|---|---:|---:|---:|
+| **XGBoost** | all | **0.400** | 0.983 | **74.7%** |
+| XGBoost | without `payment_format` | 0.276 | 0.950 | 64.2% |
+| Logistic Regression | all | 0.043 | 0.976 | 43.1% |
+| Logistic Regression | without `payment_format` | 0.022 | 0.958 | 25.4% |
 
-## 2. Project Objectives
+A random model scores a PR-AUC equal to the laundering rate (about 0.001), so XGBoost's 0.400 is roughly 360 times better than chance.
 
-- Identify potentially suspicious transaction patterns.
-- Detect unusual transfers and deviations from normal transaction behaviour.
-- Analyse relationships and flows between sender and receiver accounts.
-- Generate transaction- and account-level risk scores.
-- Create explainable alerts that compliance teams can review.
-- Visualise suspicious money flows through an account-transaction network.
-- Evaluate detection performance while accounting for highly imbalanced financial data.
+**Risk tiers on the test period** (cut-offs set by review capacity on validation):
 
-## 3. Planned Features
+| Tier | Transactions | Precision | Laundering caught | Cumulative recall |
+|---|---:|---:|---:|---:|
+| High (top 0.1%) | 931 (0.11%) | 43.5% | 405 | 42.4% |
+| Medium (next 0.9%) | 8,665 (1.00%) | 3.7% | 319 | 75.7% |
+| Low | 853,196 (98.89%) | 0.03% | 232 | 100% |
 
-| Feature | Description |
-|---|---|
-| Transaction ingestion | Load and validate transaction records from the PaySim dataset. |
-| Data quality checks | Check missing values, duplicates, invalid amounts, and inconsistent records. |
-| Feature engineering | Create behavioural features such as transaction frequency, amount patterns, balance changes, and account activity windows. |
-| Supervised detection | Train classification models to identify transactions labelled as fraudulent or suspicious in the dataset. |
-| Anomaly detection | Use unsupervised methods to flag unusual transaction behaviour. |
-| Account network analysis | Represent accounts and transfers as a graph and analyse suspicious connections or paths. |
-| Risk scoring | Combine model outputs and relevant indicators into a prioritised risk score. |
-| Alert generation | Produce investigation-ready alerts with relevant transaction and account context. |
-| Visualisation | Present trends, risk distributions, account relationships, and suspicious flows. |
+**Findings**
 
-## 4. Dataset
+- **Payment format is a shortcut in this dataset.** ACH carries 834 of the 956 laundering cases in the test period (87%), and `payment_format` is the largest SHAP driver. Without it, XGBoost still reaches PR-AUC 0.276 from behavioural features alone.
+- **Known gap:** at the validation-chosen threshold, XGBoost catches **0 of the 122 non-ACH laundering cases**. Graph features were the planned fix, but the training and validation data suggest they would not help:
+  - About 91% of non-ACH laundering is payments sent by 15 very large hub accounts, out of about 416,000 accounts (more than 5,000 outgoing payments each in 8 days). Only about 0.14% of those hubs' payments are laundering.
+  - Within the hubs, none of 14 signals separates laundering from ordinary payments, including amount, timing, repeat payments and how connected the receiver is within two hops. Every AUC was between 0.45 and 0.53, where 0.5 is a coin toss. Each signal was tested on its own, so a combination could still hold something.
+- Pattern features (fan-in, fan-out, pass-through, cycles) raised XGBoost's PR-AUC from 0.373 to 0.400 and top-1% recall from 71.2% to 74.7%. Each number comes from one training run; see the next point.
+- **One training run is not exact to the third decimal.** Rebuilt in Docker on Linux with the same data, seed and package versions, XGBoost reaches PR-AUC 0.390 with all features and 0.312 without `payment_format`, against 0.400 and 0.276 above. Only the random rows and columns each tree samples differ ([Orchestration with Airflow](#orchestration-with-airflow)). Gaps of 0.01 to 0.04 are therefore within training noise, and that includes the 0.027 gain from pattern features. Training with several seeds would show how large the noise is.
+- The most common top reasons among the 605 test alerts are "first payment between these two accounts" (387) and "dormant sender suddenly active" (148).
+- Probabilities are calibrated on validation with isotonic regression; in the top bin the model predicted 72.5% laundering against 72.4% actual on the test period.
 
-**Primary dataset:** PaySim synthetic financial transactions.
+Full analysis: [`notebooks/04_baseline_results.ipynb`](notebooks/04_baseline_results.ipynb).
 
-- Approximate size: 6.36 million transaction records.
-- Data type: Synthetic mobile-money transaction data.
-- Intended use: Experimentation, model development, and evaluation of fraud/AML detection approaches.
+### AI investigation assistant: evaluation
 
-The dataset is synthetic. Results obtained from it do not establish real-world bank deployment performance or regulatory compliance.
+The first version also recommended escalate, monitor or close. It was tested on 20 High-tier test alerts, 10 laundering and 10 not. The assistant never sees the labels.
 
-Before training, inspect the dataset schema and document the meaning of each field. In particular, verify the target label, transaction types, account identifiers, balances, and amount fields rather than assuming their definitions.
+| Measure | Result |
+|---|---:|
+| Laundering alerts it recommended escalating | 3 of 10 |
+| Non-laundering alerts it recommended escalating | 2 of 10 |
+| Reports where every transaction ID and amount matches the data | 20 of 20 |
+| Reports with no unsupported or contradictory claim | 10 of 20 |
+| Average time per alert (Qwen3 4B, RTX 3050 4 GB) | 50 s |
 
-### Data handling principles
+3 against 2 is no better than chance on this sample. All 20 recommendations also match a fixed rule: escalate if the tools found a money loop or a strong pass-through, otherwise monitor. That rule needs no language model, so it was run on all 931 High-tier alerts:
 
-- Keep raw data unchanged.
-- Store processed data separately from raw data.
-- Do not commit large datasets, credentials, or personally identifiable information to Git.
-- Record preprocessing steps so experiments can be reproduced.
-- Use time-aware train/test splits where appropriate to reduce information leakage.
+| Signal | Alerts flagged | Laundering if flagged | Laundering if not flagged | Same number picked by risk score |
+|---|---:|---:|---:|---:|
+| Money loop | 120 | 23.3% | 46.5% | 86.7% |
+| Strong pass-through | 153 | 76.5% | 37.0% | 85.6% |
+| Either (the assistant's rule) | 248 | 51.2% | 40.7% | 75.8% |
 
-## 5. Planned Machine Learning Approaches
+- **The risk score is the better guide.** For the same number of alerts it finds more laundering than either signal.
+- **A money loop is a real warning sign, but the score already counts it.** On validation, 7.7% of laundering transactions have one against 0.1% of normal ones. Inside the High tier it is not extra evidence: a payment back to the sender is already a top-3 reason for 74% of the alerts with a direct loop.
+- **A strong pass-through stands out only inside this tier.** Among validation ACH payments it is no more common in laundering (24.5%) than in normal payments (27.8%).
+- **What changed:** the assistant no longer recommends an action. The risk score ranks alerts, the assistant summarises evidence, and the analyst decides.
+- The usual unsupported claim was calling activity "normal" when no tool measured that.
+- The test-period figures were not used to change any model or threshold.
 
-### Supervised learning
+**Second evaluation.** The version without recommendations was tested on 20 different High-tier alerts:
 
-These models can learn from labelled examples in the dataset.
+| Measure | First version | Second version |
+|---|---:|---:|
+| Every transaction ID and amount matches the data | 20 of 20 | 20 of 20 |
+| Passes the automatic consistency check | 10 of 20 | 20 of 20 |
+| No wrong or unsupported statement found when read in full | not done | 14 of 20 |
 
-- **Random Forest:** A tree-ensemble baseline for transaction classification.
-- **XGBoost:** A gradient-boosted tree model for learning complex patterns in tabular transaction data.
+The automatic check cannot see every mistake. The typical one left is a wrong label, such as calling several payments from one account "fan-in from many accounts". The assistant stays experimental, and its reports need checking against the transactions.
 
-### Unsupervised learning and anomaly detection
+## How it works
 
-These approaches can help identify unusual behaviour, including patterns not represented in labelled examples.
-
-- **Isolation Forest:** Anomaly detection by isolating unusual observations.
-- **Clustering:** Group similar transaction or account behaviours and investigate outliers or unusual clusters.
-
-### Graph analytics
-
-Model the transaction system as a network:
-
-- Nodes represent accounts.
-- Directed edges represent transfers between accounts.
-- Edge attributes can include transaction amount, time, and transaction type.
-
-Graph analysis can help investigate connected accounts, repeated transfers, intermediary accounts, and potentially suspicious money-flow paths. A graph pattern is an investigation signal, not proof of criminal activity.
-
-## 6. Proposed System Workflow
-
-```text
-PaySim Dataset
-      |
-      v
-Data Ingestion and Validation
-      |
-      v
-Data Cleaning and Feature Engineering
-      |
-      +-------------------------------+
-      |               |               |
-      v               v               v
-Supervised Models  Anomaly Models  Graph Analytics
-(XGBoost,          (Isolation      (Account and
- Random Forest)     Forest,         transaction
-                    Clustering)     relationships)
-      |               |               |
-      +---------------+---------------+
-                      |
-                      v
-              Risk Scoring Layer
-                      |
-                      v
-                Alert Generation
-                      |
-                      v
-          Investigation UI / Visualisation
+```mermaid
+flowchart LR
+    A[IBM AML CSV<br/>HI-Small] --> B[Ingestion and validation<br/>CSV to Parquet + quarantine]
+    B --> C[Features<br/>leakage-safe, chronological split]
+    C --> D[Models<br/>Logistic Regression, XGBoost]
+    D --> E[Explanations<br/>SHAP reason codes]
+    E --> F[Risk score and alerts<br/>0-100 score, tiers]
+    F --> G[Streamlit dashboard<br/>alert queue, investigation, cases]
+    G -.-> H[AI investigation assistant<br/>experimental, local LLM]
 ```
 
-This is the intended workflow. Components will be connected as development progresses.
+| Stage | Module | What it does | Output |
+|---|---|---|---|
+| 1. Ingest | `src/ingestion/csv_to_parquet.py` | Reads the raw CSV in chunks, applies a fixed schema, builds bank-qualified account IDs, assigns stable transaction IDs, sends invalid rows to quarantine with a reason | `data/processed/`, `data/quarantine/` |
+| 2. Features | `src/features/build_features.py` | Builds transaction, sender and receiver history features from strictly earlier transactions only; splits train/validation/test by time | `data/features/` |
+| 3. Train | `src/models/supervised/train_baselines.py` | Trains Logistic Regression and XGBoost with and without `payment_format`; picks thresholds on validation; evaluates alert budgets | `outputs/models/`, `outputs/metrics/` |
+| 4. Explain | `src/explain/reason_codes.py` | Exact TreeSHAP values from XGBoost turned into plain-English reasons per alert | `outputs/reports/`, `outputs/figures/` |
+| 5. Score | `src/scoring/risk_scoring.py` | 0-100 risk score, High/Medium/Low tiers, calibrated probability, alerts table | `outputs/alerts/`, `outputs/metrics/` |
+| 6. Dashboard | `app/dashboard.py` | Overview, alert queue, investigation view, model performance, case management | `outputs/cases/` (SQLite, git-ignored) |
+| Experimental | `src/agent/` | Local LLM (Ollama) that calls investigation tools, writes a case report and fact-checks every ID and amount | `outputs/agent/` (git-ignored) |
 
-## 7. Repository Structure
+### Design decisions
 
-The current repository scaffold is organised as follows:
+- **No data leakage.** Every feature uses only transactions with a strictly earlier timestamp and never the label. Exchange rates are estimated from the training period only. Thresholds, tier cut-offs and calibration are fitted on validation.
+- **Chronological split.** Train 1-6 Sep (3,248,921 transactions, 2,530 laundering), validation 7-8 Sep (965,524 / 1,036), test 9-10 Sep (862,792 / 956). The 11-18 Sep tail only holds the ends of laundering patterns, so it is excluded. The decision is documented in [`notebooks/03_data_validation.ipynb`](notebooks/03_data_validation.ipynb).
+- **Nothing is dropped silently.** Rows that fail validation go to a quarantine folder with a reason. All 5,078,345 HI-Small rows passed.
+- **Account IDs are bank-qualified**, because account codes are only unique within a bank.
+- **Ablation without `payment_format`** measures how much the models lean on the ACH shortcut.
+- **Alert budgets, not just F1.** Models are compared on how much laundering they catch in the top 0.1%, 0.5% and 1% of scores, which is how an investigation team's capacity works.
+- **Humans decide.** Risk scores and AI reports are signals for review; the AI assistant never sees labels.
 
-```text
-real-time-aml-detection-platform/
-|
-|-- airflow/       # Workflow orchestration and scheduled pipelines
-|-- app/           # Application entry point and user-facing components
-|-- config/        # Application and pipeline configuration
-|-- data/          # Dataset storage and data organisation
-|-- docker/        # Container and deployment configuration
-|-- docs/          # Project documentation and design notes
-|-- notebooks/     # Exploratory data analysis and experiments
-|-- outputs/       # Generated reports, charts, and model outputs
-|-- scripts/       # Utility and execution scripts
-|-- src/           # Core source code
-|-- tests/         # Unit and integration tests
-|
-|-- LICENSE
-|-- Makefile
-|-- project_structure.txt
-|-- pyproject.toml
-|-- README.md
-```
+## Dashboard
 
-The descriptions above indicate the intended responsibility of each directory. Update this section if the implementation assigns a different responsibility to a folder.
+Run `streamlit run app/dashboard.py` (or double-click `run_dashboard.bat` on Windows). It opens straight after cloning, using the alert and metric files already in `outputs/`; the account-level views need the feature files from pipeline step 2.
 
-## 8. Technology and Tools
+- **Overview:** transactions scored, alert counts by tier, open cases, alerts over time, alerts by payment format and the most common reasons.
+- **Live monitor:** payments scored from Kafka as they arrive, with speed, delay and the newest alerts.
+- **Alert queue:** highest risk first, filtered by tier, case status, payment format, minimum risk score, date range and account ID.
+- **Investigation:** per alert, tabs for *Why flagged* (SHAP reasons), *Account network*, *Sender timeline*, *AI investigation* and *Case*.
+- **Case management:** status (New, In review, Escalated, Closed - false positive, Closed - reported), assignee and notes, stored in SQLite.
+- **Model performance:** laundering caught against review budget, calibration and global SHAP importance.
 
-The planned tools and techniques include:
+![Live monitor: payments scored from Kafka as they arrive](docs/live_monitor.png)
 
-- **Language:** Python
-- **Data processing:** pandas, NumPy
-- **Machine learning:** scikit-learn, XGBoost
-- **Graph analytics:** NetworkX (or another graph library if selected)
-- **Visualisation:** Matplotlib, Seaborn, Plotly, or a selected graph visualisation tool
-- **Workflow orchestration:** Apache Airflow
-- **Containerisation:** Docker
-- **Testing:** pytest
-
-The final dependencies and supported versions should be maintained in `pyproject.toml`. Tools listed here are planned choices and should be removed if they are not adopted.
-
-## 9. Model Evaluation Strategy
-
-Fraud and suspicious-transaction datasets are often highly imbalanced. Accuracy alone can therefore be misleading.
-
-Evaluate models using:
-
-- **Precision:** Of the transactions flagged, how many are actually positive?
-- **Recall:** Of the actual positive transactions, how many were detected?
-- **F1-score:** Harmonic mean of precision and recall.
-- **PR-AUC:** Useful for evaluating performance on imbalanced classification data.
-- **ROC-AUC:** Measures ranking performance across classification thresholds.
-- **Confusion matrix:** Shows true positives, false positives, true negatives, and false negatives.
-
-Also document the decision threshold, false-positive workload, and detection coverage. Split data before fitting preprocessing steps, and fit scalers or encoders on training data only.
-
-## 10. Risk Scoring and Alerts
-
-A future alert record should provide enough context for an analyst to understand why it was generated. Useful fields may include:
-
-- Alert ID and timestamp.
-- Transaction ID and involved account identifiers.
-- Model risk score and selected decision threshold.
-- Triggering indicators or contributing features.
-- Related transactions or graph connections.
-- Review status, analyst notes, and final disposition.
-
-Risk scores should support prioritisation, not be presented as a definitive determination that a transaction is criminal.
-
-## 11. Getting Started
+## Getting started
 
 ### Prerequisites
 
-- Python version supported by the project's `pyproject.toml`.
-- Git.
-- Access to the PaySim dataset.
-- Docker and Apache Airflow only when running the corresponding components.
+- Python 3.12 or newer (developed and tested on Python 3.15, Windows)
+- Git
+- The IBM AML dataset: download `HI-Small_Trans.csv` from [Kaggle](https://www.kaggle.com/datasets/ealtman2019/ibm-transactions-for-anti-money-laundering-aml)
+- Optional, for the AI assistant only: [Ollama](https://ollama.com) with `ollama pull qwen3:4b-instruct-2507-q4_K_M` (the non-thinking build of Qwen3 4B; the original `qwen3:4b` reasons in plain text before every tool call and is several times slower)
 
 ### Setup
 
-1. Clone the repository:
+```bash
+git clone https://github.com/Atharva0630/real-time-aml-detection-platform.git
+cd real-time-aml-detection-platform
+python -m venv venv
+```
 
-   ```bash
-   git clone https://github.com/fayyazkhan08/real-time-aml-detection-platform.git
-   cd real-time-aml-detection-platform
-   ```
+Activate the environment:
 
-2. Create and activate a virtual environment:
+```bash
+# Windows (Command Prompt)
+venv\Scripts\activate
 
-   **Windows PowerShell**
-   ```powershell
-   python -m venv .venv
-   .\.venv\Scripts\Activate.ps1
-   ```
+# Linux / macOS
+source venv/bin/activate
+```
 
-   **Linux / macOS**
-   ```bash
-   python3 -m venv .venv
-   source .venv/bin/activate
-   ```
+Install dependencies and place the data:
 
-3. Install project dependencies using the package configuration maintained in `pyproject.toml`. Add the exact installation command here once the dependency groups and package configuration are finalised.
+```bash
+pip install -r requirements.txt
+```
 
-4. Place the dataset in the appropriate location under `data/`. Keep raw data separate from processed data and follow the repository's data-handling rules.
+Put `HI-Small_Trans.csv` in `data/raw/ibm_aml/`.
 
-5. Follow the component-specific instructions in `docs/` as ingestion, training, orchestration, and application workflows are implemented.
+### Run the pipeline
 
-> **Development note:** The repository is currently at the initial scaffold stage. Do not assume that a complete end-to-end pipeline or application can be launched until its entry points and run commands have been added and tested.
+Run each stage from the project root, in order:
 
-## 12. Responsible Use and Limitations
+```bash
+python -m src.ingestion.csv_to_parquet --dataset HI-Small
+python -m src.features.build_features --dataset HI-Small
+python -m src.models.supervised.train_baselines --dataset HI-Small
+python -m src.explain.reason_codes --dataset HI-Small
+python -m src.scoring.risk_scoring --dataset HI-Small
+streamlit run app/dashboard.py
+```
 
-- This project is an educational and technical prototype, not a certified AML compliance system.
-- PaySim is synthetic and may not represent the full complexity of real banking activity.
-- Model predictions and graph patterns are signals for human review, not proof of wrongdoing.
-- False positives and false negatives must be measured and documented.
-- Any real-world use would require appropriate data governance, security, privacy controls, auditability, human oversight, and review against applicable laws and regulatory requirements.
+Optional AI assistant (Ollama running):
 
-## 13. Roadmap
+```bash
+python -m src.agent.investigator --alert ALERT-000001
+python -m src.agent.evaluate_agent --n 20                  # 20-alert evaluation
+python -m src.agent.evaluate_agent --recheck --rule-check  # re-score and test the rule, no model needed
+```
 
-- [ ] Inspect and document the PaySim dataset schema.
-- [ ] Build data ingestion and validation.
-- [ ] Perform exploratory data analysis.
-- [ ] Implement transaction feature engineering.
-- [ ] Establish baseline classification models.
-- [ ] Train and evaluate Random Forest and XGBoost.
-- [ ] Implement Isolation Forest and clustering experiments.
-- [ ] Build account-transaction graph representation.
-- [ ] Develop graph-based indicators and visualisations.
-- [ ] Implement risk scoring and alert generation.
-- [ ] Connect the application interface to the detection pipeline.
-- [ ] Add automated tests, logging, and reproducible workflows.
-- [ ] Containerise and document deployment.
+On a 4 GB GPU, add `--num-gpu 99` (or set the environment variable `AGENT_NUM_GPU=99`) so the whole model runs on the GPU; otherwise Ollama may leave part of it on the CPU.
 
-## 14. Intended Audience
+### Streaming with Kafka
 
-This project demonstrates practical skills relevant to:
+```mermaid
+flowchart LR
+    A[Replay producer<br/>test period, no labels] --> B[(Kafka topic<br/>aml.transactions)]
+    B --> C[Live scorer<br/>28 features, XGBoost,<br/>risk tier, SHAP reasons]
+    C --> D[(SQLite<br/>outputs/live)]
+    D --> E[Dashboard<br/>Live monitor]
+```
 
-- Data Science and Machine Learning.
-- Big Data processing and pipeline development.
-- Financial crime analytics and AML monitoring.
-- Graph analytics and anomaly detection.
-- Model evaluation, explainability, and risk prioritisation.
+Replaying the whole test period through Kafka gave exactly the batch results:
 
-It is intended as a portfolio and learning project relevant to roles and teams in banking, financial services, consulting, and financial compliance.
+| Check | Result |
+|---|---|
+| Live feature values compared with batch | 24,158,176 compared, 0 different |
+| Payments scored live | 862,792 |
+| Alerts, live and batch | 9,596 and 9,596: same payments, scores, tiers and top reasons |
+| Scoring speed on a laptop | about 6,600 payments per second |
+| Typical delay from Kafka to a finished score | 145 ms, with about 4,350 payments arriving per second |
 
----
+Needs [Docker Desktop](https://docs.docker.com/desktop/setup/install/windows-install/). Start Kafka and create the topic:
 
-## Author
+```bash
+docker compose up -d --wait
+docker exec aml-kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --if-not-exists --topic aml.transactions --partitions 1
+```
 
-**Fayyaz Khan**, **Atharva Bhardwaj**, **Divyanshu Ranjan**
+Then use three terminals:
 
-GitHub: [@fayyazkhan08](https://github.com/fayyazkhan08) [@Atharva0630](https://github.com/Atharva0630) [@divyanshusvm](https://github.com/divyanshusvm)
+```bash
+python -m src.streaming.stream_scorer                   # 1: wait for "Ready", runs until Ctrl+C
+streamlit run app/dashboard.py                          # 2: open the Live monitor page
+python -m src.producers.replay_producer --speed 600     # 3: 10 minutes of payments per second
+```
 
-Repository: [real-time-aml-detection-platform](https://github.com/fayyazkhan08/real-time-aml-detection-platform)
+The Live monitor page refreshes every 2 seconds. "Alerts from" in the sidebar switches the alert queue and the investigation pages between batch and live alerts. Two checks compare streaming with the batch pipeline:
+
+```bash
+python -m src.streaming.check_features    # every live feature value, no Kafka needed
+python -m src.streaming.check_alerts      # every live alert, after stream_scorer has run
+```
+
+- **Same features live and in batch.** `src/streaming/online_features.py` computes the 28 features one payment at a time. A payment only counts as history once the clock has moved past its minute, which is the batch rule.
+- **One partition.** Kafka keeps order only within a partition, and the sender and receiver history needs every payment in time order. More partitions would need a shared store for the account history.
+- **No labels on the topic.** `is_laundering` is never sent.
+- **Safe to restart.** The scorer re-reads the topic from its first message and rebuilds its results, so a restart gives the same alerts. Payments sent twice count once. Late or invalid messages are kept in a separate table with the reason.
+
+To replay from the beginning, empty the topic first: `docker compose down`, then start Kafka and create the topic again.
+
+### Orchestration with Airflow
+
+An Airflow DAG, `aml_batch_pipeline`, rebuilds the whole batch pipeline from the raw CSV in a clean Linux container and checks each stage against the results in this repository.
+
+```mermaid
+flowchart LR
+    P[prepare] --> I[ingest] --> CI{check} --> F[features] --> CF{check} --> T[train] --> CM{check}
+    CM --> E[explain] --> S[score] --> CR{check} --> R[report]
+```
+
+- **A check after each stage.** Data is checked against this repository: row counts after ingestion and after the split, and every feature value against `data/features` (when that folder exists). Models, tiers, alerts, reasons and global SHAP importance are checked against an earlier Docker run saved in `outputs/docker_reference/` (see below). Each comparison is `same`, `close` (small differences within the tolerances in `src/pipeline/checks.py`) or `different`. A `different` stops the run.
+- **The project's data and results are never overwritten.** The project folder is mounted read-only. Each run works in its own folder in a Docker volume and writes only its report to `outputs/airflow/<run>/` (git-ignored).
+- **The same package versions as `requirements.txt`.** The image has a separate Python environment for the pipeline (`airflow/requirements-pipeline.txt`), so Airflow's packages and the pipeline's do not mix.
+- **Started by hand.** The data does not change, so the DAG has no schedule.
+- **Streaming stays outside Airflow.** The live scorer runs until it is stopped; Airflow is for jobs that start and finish.
+- **Local setup only.** `airflow standalone` runs Airflow's services in one container with a SQLite database, reachable from this computer only.
+
+A run needs about 6 GB of free memory in Docker: building the features and training the models each peak at about 4.6 GB. The `prepare` task stops a run at the start when less is free. On Windows, Docker Desktop gets its memory from WSL, by default half of the computer's memory. To give it 12 GB, create `%UserProfile%\.wslconfig` with:
+
+```ini
+[wsl2]
+memory=12GB
+```
+
+Then run `wsl --shutdown` and start Docker Desktop again.
+
+```bash
+docker compose up -d --build --wait airflow     # the first build takes a few minutes
+docker exec aml-airflow cat /opt/airflow/simple_auth_manager_passwords.json.generated
+```
+
+Open http://localhost:8080, log in as `admin` with the password shown, open `aml_batch_pipeline` and press **Trigger**. The run's report is saved to `outputs/airflow/<run>/report.md`.
+
+**Results of four runs on the laptop** (12 CPUs, 12 GB for Docker):
+
+| Step | Time | Peak memory |
+|---|---:|---:|
+| CSV to Parquet | 26 s | 0.6 GB |
+| Features and split | 1 min 43 s | 4.5 GB |
+| Train models | 4 min 36 s | 4.5 GB |
+| SHAP reason codes | 4 s | 1.2 GB |
+| Risk scores and alerts | 11 s | 1.7 GB |
+| **Whole run** | **about 7 minutes** | |
+
+| Check | Result |
+|---|---|
+| Rows after ingestion and after the split | same as published in all four runs |
+| Feature values against `data/features` | 172,626,058 compared, all identical, in all four runs |
+| Models, tiers, 9,199 alerts and their reasons | identical between Docker runs: run 4 against run 3 (the reference), and run 2's models against run 1's |
+| Logistic Regression, Docker against the published (Windows) models | identical with all features; without `payment_format` 8,697 instead of 8,699 payments flagged |
+| XGBoost, Docker against the published (Windows) models | different trees, see below |
+
+| XGBoost on the test period | Windows (published) | Docker (Linux) |
+|---|---:|---:|
+| PR-AUC, all features | 0.400 | 0.390 |
+| Recall at the validation threshold | 37.6% | 41.2% |
+| PR-AUC, without `payment_format` | 0.276 | 0.312 |
+| High tier: payments, laundering | 931, 405 | 1,301, 443 |
+| Alerts (High and Medium) | 9,596 | 9,199 |
+| Published alerts also in the Docker alerts | | 83.9% |
+
+The rest of this README, the dashboard and the AI assistant's evaluation use the published Windows results.
+
+**Why models are checked against a Docker run, not the published results.** XGBoost picks random rows and columns for each tree (`subsample=0.8`, `colsample_bytree=0.8`). With the same seed, those picks differ between Windows and Linux, so the trees differ too. Training is repeatable on each system: retraining on the Windows laptop gives the published models to the last digit, and two Docker runs give identical models. The report therefore also compares each run with the published Windows results, for information only. The reference in `outputs/docker_reference/` was made on an x86-64 laptop with 12 CPUs; another kind of computer may give slightly different models.
+
+To make a run the Docker reference, copy its results into the repository and commit them:
+
+```bash
+robocopy outputs\airflow\<run>\docker_reference outputs\docker_reference
+```
+
+Without a reference, the model and alert checks are skipped and the report says so.
+
+`docker compose stop airflow` stops Airflow and keeps its history. `docker compose --profile airflow down -v` deletes the container, the run history and the run folders.
+
+### Tests
+
+```bash
+python -m pytest
+```
+
+Unit tests cover ingestion, features, model training, reason codes, risk scoring, the dashboard's data layer, the AI assistant's tools, streaming, and the Airflow DAG and its checks (without Airflow installed).
+
+## Repository structure
+
+```text
+real-time-aml-detection-platform/
+├── app/                  Streamlit dashboard (pages, charts, case storage, theme)
+├── config/               config.yaml (Kafka address and topic names)
+├── notebooks/
+│   ├── 01_data_understanding.ipynb
+│   ├── 02_ml_model_development.ipynb  first trial on generated data, not AML data
+│   ├── 03_data_validation.ipynb     data checks and split decision
+│   └── 04_baseline_results.ipynb    results and findings
+├── outputs/
+│   ├── alerts/           alerts table with reasons
+│   ├── docker_reference/ results of a Docker run, which Airflow runs are checked against
+│   ├── figures/          SHAP global importance chart
+│   ├── metrics/          model, alert-budget, payment-format and tier results
+│   └── reports/          alerts with top SHAP reasons
+├── src/
+│   ├── ingestion/        CSV to Parquet with validation and quarantine
+│   ├── features/         leakage-safe features and chronological split
+│   ├── models/           baseline models (supervised); unsupervised planned
+│   ├── evaluation/       metrics
+│   ├── explain/          SHAP reason codes
+│   ├── scoring/          risk score, tiers, alerts
+│   ├── agent/            experimental AI investigation assistant
+│   ├── schema/           Kafka message format and validation
+│   ├── producers/        replays past payments into Kafka
+│   ├── streaming/        live features, live scoring and the live-vs-batch checks
+│   ├── pipeline/         Airflow tasks: run folders, pipeline steps and checks
+│   └── graph/            placeholder
+├── tests/unit/           pytest unit tests
+├── airflow/              Airflow image (Dockerfile, pipeline packages) and dags/
+├── docker-compose.yml    Kafka broker and Airflow for local use
+├── requirements.txt
+└── run_dashboard.bat     Windows launcher for the dashboard
+```
+
+Raw data, Parquet files, trained models, case databases and AI reports are git-ignored.
+
+## Roadmap
+
+- [x] Ingestion and validation (Parquet, quarantine)
+- [x] Data validation notebook and split decision
+- [x] Leakage-safe behavioural features
+- [x] Pattern features: fan-in, fan-out, pass-through, cycles
+- [x] Logistic Regression and XGBoost baselines with payment-format ablation and alert-budget evaluation
+- [x] SHAP reason codes for every alert
+- [x] 0-100 risk score, tiers, calibrated probability and alerts table
+- [x] Streamlit dashboard with case management
+- [x] Unit tests (pytest)
+- [x] AI investigation assistant: evaluated on 2 x 20 alerts (useful for summaries, not for decisions)
+- [x] Checked whether graph features could catch non-ACH laundering (unlikely, see Findings)
+- [ ] Anomaly detection (Isolation Forest)
+- [x] Streaming with Apache Kafka: replay, live features, live scoring and a live dashboard view
+- [x] Orchestration with Apache Airflow: rebuilds the batch pipeline from the raw CSV in Docker, with a check after each stage
+- [ ] Docker image for the dashboard
+- [ ] Run on the HI-Large dataset
+
+## Data and limitations
+
+- Data: IBM's synthetic AML transactions, generated by a multi-agent simulation and described in Altman et al., [*Realistic Synthetic Financial Transactions for Anti-Money Laundering Models*](https://arxiv.org/abs/2306.16424) (2023). The data is released under the CDLA-Sharing-1.0 licence and is not included in this repository.
+- Results come from synthetic data and do not show real-bank performance.
+- The models lean on payment format and currently miss non-ACH laundering.
+- Scores, reason codes and AI reports are signals for human review, not proof of wrongdoing.
+
+## Team
+
+Team project by Fayyaz Khan ([@fayyazkhan08](https://github.com/fayyazkhan08)), Atharva Bhardwaj ([@Atharva0630](https://github.com/Atharva0630)) and Divyanshu Ranjan ([@divyanshusvm](https://github.com/divyanshusvm)). The pipeline, models and dashboard were implemented by Atharva Bhardwaj.
+
+Team repository: [fayyazkhan08/real-time-aml-detection-platform](https://github.com/fayyazkhan08/real-time-aml-detection-platform)
+
+## License
+
+[MIT](LICENSE)

@@ -1,0 +1,16 @@
+venv/
+__pycache__/
+.ipynb_checkpoints/
+.pytest_cache/
+.env
+data/raw/
+data/processed/
+data/quarantine/
+outputs/models/
+*.parquet
+data/features/
+outputs/cases/
+outputs/agent/
+outputs/reports/*_agent_reports.jsonl
+outputs/live/
+outputs/airflow/
